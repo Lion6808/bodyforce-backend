@@ -626,12 +626,14 @@ app.post("/api/email/send", isAdmin, async (req, res) => {
         </div>
       `;
 
-      await resend.emails.send({
+      // Resend renvoie { data, error } au lieu de lever une exception en cas d'échec
+      const { error: sendError } = await resend.emails.send({
         from: "BodyForce Club <contact@at7.fr>",
         to: recipient.email,
         subject: subject,
         html: htmlContent,
       });
+      if (sendError) throw new Error(sendError.message || "Échec d'envoi Resend");
 
       results.sent.push({ email: recipient.email, name: recipient.firstName || recipient.name });
       console.log(`[${i + 1}/${recipients.length}] Email envoyé à: ${recipient.email}`);
