@@ -11,7 +11,7 @@ if (!process.env.INTRATONE_EMAIL) {
 }
 
 // Pas d'attente recup pour le test (les événements sont déjà en mémoire)
-process.env.INTRATONE_RECUP_WAIT_MS = "5000";
+process.env.INTRATONE_READ_AT_S = "5";
 
 const { syncIntratone } = require("./intratone-sync");
 

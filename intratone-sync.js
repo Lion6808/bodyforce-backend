@@ -19,8 +19,10 @@ const INTRATONE = {
 const SUPABASE_URL = process.env.SUPABASE_URL || "";
 const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 
-// Délai d'attente après "Récupérer" avant de rafraîchir et lister (en ms)
-const RECUP_WAIT_MS = parseInt(process.env.INTRATONE_RECUP_WAIT_MS || "180000", 10);
+// Lectures de la liste, en secondes après "Récupérer" : la centrale répond en un temps
+// variable, et relire le site ne la sollicite pas. Le run doit finir avant les 10 minutes
+// du bouton de l'appli : un nouveau lancement annule celui en cours.
+const READ_AT_S = (process.env.INTRATONE_READ_AT_S || "180,300,480").split(",").map(Number);
 // Garde-fou de lecture : 40 pages = 1 000 événements
 const MAX_PAGES = parseInt(process.env.INTRATONE_MAX_PAGES || "40", 10);
 const BACKFILL_PAGES = parseInt(process.env.INTRATONE_BACKFILL_PAGES || "0", 10);
@@ -413,6 +415,26 @@ async function backfillRefused(session, maxPages) {
   }
 }
 
+// Enregistre à chaque lecture. Tout est renvoyé à chaque fois (upsert), car deux passages
+// du même badge dans la même minute, l'un refusé l'autre accepté, doivent rester fusionnés.
+async function readSeveralTimes(readAt, read, insert, pause = wait) {
+  const seen = new Set();
+  let elapsed = 0;
+  for (const at of readAt) {
+    if (at > elapsed) {
+      log(`Attente de ${at - elapsed}s...`);
+      await pause((at - elapsed) * 1000);
+      elapsed = at;
+    }
+    const events = await read();
+    const before = seen.size;
+    events.forEach((e) => seen.add(`${e.badgeId}|${e.timestamp}`));
+    log(`Lecture à ${at}s : ${events.length} événements, ${seen.size - before} pas encore lus dans ce run`);
+    if (events.length) await insert(events);
+  }
+  return seen.size;
+}
+
 // --- Orchestrateur principal ---
 async function syncIntratone() {
   log("========== Début synchronisation ==========");
@@ -420,29 +442,22 @@ async function syncIntratone() {
     const session = await login();
     await initSession(session);
 
-    const recupOk = await triggerRecup(session);
-    if (recupOk) {
-      log(`Attente de ${RECUP_WAIT_MS / 1000}s...`);
-      await wait(RECUP_WAIT_MS);
-      await refreshEventsBuffer(session);
-    }
-
     const lastKnown = await fetchLastKnownTimestamp();
-    const events = await collectNewEvents((page) => fetchEventsPage(session, page), lastKnown);
-    log(`${events.length} événements trouvés`);
+    log(`Dernier passage déjà enregistré : ${lastKnown || "aucun"}`);
 
-    let supaResult = { inserted: 0 };
-    if (events.length > 0) {
-      supaResult = await insertToSupabase(events);
-      log(`Supabase: ${supaResult.inserted} traités`);
-    }
+    const recupOk = await triggerRecup(session);
+    const read = async () => {
+      await refreshEventsBuffer(session);
+      return collectNewEvents((page) => fetchEventsPage(session, page), lastKnown);
+    };
+    const total = await readSeveralTimes(recupOk ? READ_AT_S : [0], read, insertToSupabase);
 
     // Rattrapage ponctuel des refus anciens : INTRATONE_BACKFILL_PAGES=N
     // (variable à poser le temps d'un run puis à retirer sur Render)
     if (BACKFILL_PAGES > 1) await backfillRefused(session, BACKFILL_PAGES);
 
     log("========== Fin synchronisation ==========");
-    return { success: true, events: events.length, supabase: supaResult };
+    return { success: true, events: total };
   } catch (err) {
     log(`ERREUR: ${err.message}`);
     return { success: false, error: err.message };
@@ -471,4 +486,4 @@ if (require.main === module) {
 
 
 // --- Export pour CRON ---
-module.exports = { syncIntratone, parseEventsHTML, collectNewEvents };
+module.exports = { syncIntratone, parseEventsHTML, collectNewEvents, readSeveralTimes };

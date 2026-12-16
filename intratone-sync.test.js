@@ -1,7 +1,7 @@
 // Lancer : npm test (pas "node --test" seul : il exécuterait aussi test-intratone-sync.js, une vraie synchro)
 const test = require("node:test");
 const assert = require("node:assert");
-const { parseEventsHTML, collectNewEvents } = require("./intratone-sync");
+const { parseEventsHTML, collectNewEvents, readSeveralTimes } = require("./intratone-sync");
 
 const row = (icon, date, badge) =>
   `<tr><td><img src="${icon}"></td><td>${date}</td><td>Porte</td><td>${badge}</td><td>Nom</td></tr>`;
@@ -64,4 +64,19 @@ test("s'arrête en fin de liste et au nombre maximal de pages", async () => {
 test("une page illisible fait échouer le run", async () => {
   const { fetchPage } = list(500);
   await assert.rejects(collectNewEvents(async (p) => (p === 2 ? [] : fetchPage(p)), evt(60).timestamp), /page 2/);
+});
+
+test("plusieurs lectures : un passage arrivé tard est enregistré dans le même run", async () => {
+  const pauses = [];
+  const inserted = [];
+  const reads = [[evt(5)], [evt(5)], [evt(1), evt(5)]];
+  const total = await readSeveralTimes(
+    [180, 300, 480],
+    async () => reads.shift(),
+    async (events) => inserted.push(events.length),
+    async (ms) => pauses.push(ms / 1000)
+  );
+  assert.deepStrictEqual(pauses, [180, 120, 180]);
+  assert.deepStrictEqual(inserted, [1, 1, 2]);
+  assert.strictEqual(total, 2);
 });
