@@ -183,7 +183,8 @@ async function refreshEventsBuffer(session) {
 
 // --- Étape 5 : Lister les événements ---
 async function fetchEventsPage(session, page) {
-  const body = page > 1 ? `epag=${page}&SID=${session.sid}` : undefined;
+  // epag=1 explicite : sans lui, Intratone renvoie la dernière page consultée dans la session
+  const body = `epag=${page}&SID=${session.sid}`;
   const res = await intratonePost(session, "/fr/data/events/evts_list.php", body);
   if (res.status !== 200) throw new Error(`evts_list page ${page} HTTP ${res.status}`);
   return parseEventsHTML(res.body.toString("utf-8"));
