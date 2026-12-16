@@ -1,7 +1,7 @@
 // Lancer : npm test (pas "node --test" seul : il exécuterait aussi test-intratone-sync.js, une vraie synchro)
 const test = require("node:test");
 const assert = require("node:assert");
-const { parseEventsHTML } = require("./intratone-sync");
+const { parseEventsHTML, collectNewEvents } = require("./intratone-sync");
 
 const row = (icon, date, badge) =>
   `<tr><td><img src="${icon}"></td><td>${date}</td><td>Porte</td><td>${badge}</td><td>Nom</td></tr>`;
@@ -25,4 +25,43 @@ test("heure de Paris convertie en UTC autour du changement d'heure", () => {
 test("ko.png = refusé, toute autre icône = accepté", () => {
   const ev = parse(row("ko.png", "15/01/26 08:05", "A"), row("ok.gif", "15/01/26 08:06", "B"));
   assert.deepStrictEqual(ev.map((e) => [e.badgeId, e.accepte]), [["A", false], ["B", true]]);
+});
+
+// Liste fictive : un passage par minute, du plus récent (n = 0) au plus ancien
+const T0 = Date.UTC(2026, 11, 16, 20, 0);
+const evt = (n) => ({ badgeId: `B${n}`, timestamp: new Date(T0 - n * 60000).toISOString(), accepte: true });
+const list = (total) => {
+  const calls = [];
+  const fetchPage = async (page) => {
+    calls.push(page);
+    const start = Math.min((page - 1) * 25, Math.max(0, total - 25));
+    return Array.from({ length: Math.min(25, total) }, (_, i) => evt(start + i));
+  };
+  return { calls, fetchPage };
+};
+
+test("une seule page lue quand elle rejoint le dernier passage connu", async () => {
+  const { calls, fetchPage } = list(500);
+  assert.strictEqual((await collectNewEvents(fetchPage, evt(10).timestamp)).length, 25);
+  assert.deepStrictEqual(calls, [1]);
+});
+
+test("remonte les pages jusqu'au dernier passage connu, sans reprendre les plus anciens", async () => {
+  const { calls, fetchPage } = list(500);
+  const ev = await collectNewEvents(fetchPage, evt(60).timestamp);
+  assert.deepStrictEqual(calls, [1, 2, 3]);
+  assert.deepStrictEqual(ev.map((e) => e.badgeId), Array.from({ length: 61 }, (_, i) => `B${i}`));
+});
+
+test("s'arrête en fin de liste et au nombre maximal de pages", async () => {
+  const short = list(40);
+  assert.strictEqual((await collectNewEvents(short.fetchPage, evt(9999).timestamp)).length, 40);
+  const long = list(5000);
+  await collectNewEvents(long.fetchPage, evt(4000).timestamp, 4);
+  assert.deepStrictEqual(long.calls, [1, 2, 3, 4]);
+});
+
+test("une page illisible fait échouer le run", async () => {
+  const { fetchPage } = list(500);
+  await assert.rejects(collectNewEvents(async (p) => (p === 2 ? [] : fetchPage(p)), evt(60).timestamp), /page 2/);
 });

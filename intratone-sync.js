@@ -5,8 +5,6 @@
 // Description: Synchronisation automatique Intratone → Supabase (CRON-ready)
 
 const https = require("https");
-let webpush = null;
-try { webpush = require("web-push"); } catch (_) {}
 
 // --- Configuration (variables d'environnement) ---
 const INTRATONE = {
@@ -21,16 +19,10 @@ const INTRATONE = {
 const SUPABASE_URL = process.env.SUPABASE_URL || "";
 const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 
-const VAPID_PUBLIC_KEY  = process.env.VAPID_PUBLIC_KEY  || "";
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "";
-const VAPID_EMAIL       = process.env.VAPID_EMAIL       || "mailto:admin@bodyforce.fr";
-
-if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
-  webpush.setVapidDetails(VAPID_EMAIL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
-}
-
 // Délai d'attente après "Récupérer" avant de rafraîchir et lister (en ms)
 const RECUP_WAIT_MS = parseInt(process.env.INTRATONE_RECUP_WAIT_MS || "180000", 10);
+// Garde-fou de lecture : 40 pages = 1 000 événements
+const MAX_PAGES = parseInt(process.env.INTRATONE_MAX_PAGES || "40", 10);
 const BACKFILL_PAGES = parseInt(process.env.INTRATONE_BACKFILL_PAGES || "0", 10);
 
 // --- Helpers HTTP ---
@@ -188,10 +180,49 @@ async function refreshEventsBuffer(session) {
 }
 
 // --- Étape 5 : Lister les événements ---
-async function fetchEventsList(session) {
-  const res = await intratonePost(session, "/fr/data/events/evts_list.php");
-  if (res.status !== 200) throw new Error(`evts_list HTTP ${res.status}`);
-  return res.body.toString("utf-8");
+async function fetchEventsPage(session, page) {
+  const body = page > 1 ? `epag=${page}&SID=${session.sid}` : undefined;
+  const res = await intratonePost(session, "/fr/data/events/evts_list.php", body);
+  if (res.status !== 200) throw new Error(`evts_list page ${page} HTTP ${res.status}`);
+  return parseEventsHTML(res.body.toString("utf-8"));
+}
+
+// Remonte la liste (25 événements par page, du plus récent au plus ancien) jusqu'au
+// dernier passage déjà enregistré. Une page illisible fait échouer le run AVANT toute
+// insertion : sinon le repère avancerait et le trou ne serait jamais comblé.
+async function collectNewEvents(fetchPage, lastKnown, maxPages = MAX_PAGES) {
+  const events = await fetchPage(1);
+  if (!lastKnown || !events.length) return events;
+
+  const limit = new Date(lastKnown).getTime();
+  const time = (e) => new Date(e.timestamp).getTime();
+  const key = (e) => `${e.badgeId}|${e.timestamp}|${e.accepte}`;
+  const seen = new Set(events.map(key));
+  let current = events;
+
+  for (let page = 2; Math.min(...current.map(time)) > limit; page++) {
+    if (page > maxPages) {
+      log(`ATTENTION: ${maxPages} pages lues sans rejoindre le dernier passage connu, passages manquants possibles`);
+      break;
+    }
+    current = await fetchPage(page);
+    if (!current.length) throw new Error(`evts_list page ${page} vide ou illisible`);
+    // Au-delà de la fin, Intratone renvoie des lignes déjà lues
+    const fresh = current.filter((e) => !seen.has(key(e)));
+    if (!fresh.length) break;
+    fresh.forEach((e) => seen.add(key(e)));
+    // Les plus anciens sont déjà en base, ou en ont été retirés volontairement
+    events.push(...fresh.filter((e) => time(e) >= limit));
+  }
+  return events;
+}
+
+async function fetchLastKnownTimestamp() {
+  const rows = await supabaseGet(
+    "presences",
+    `select=timestamp&timestamp=lte.${encodeURIComponent(new Date().toISOString())}&order=timestamp.desc&limit=1`
+  );
+  return rows[0]?.timestamp || null;
 }
 
 // Décalage de Paris (minutes) à un instant donné : heure d'été du dernier dimanche
@@ -258,7 +289,7 @@ function parseEventsHTML(rawJson) {
   return events;
 }
 
-// --- Helpers Supabase REST (GET / DELETE) ---
+// --- Helpers Supabase REST ---
 function supabaseRestRequest(method, path, queryString, body) {
   const parsedUrl = new URL(SUPABASE_URL);
   const restPath =
@@ -286,10 +317,6 @@ async function supabaseGet(table, queryString) {
     throw new Error(`Supabase GET ${table} HTTP ${res.status}: ${res.body.toString("utf-8").substring(0, 200)}`);
   }
   return JSON.parse(res.body.toString("utf-8"));
-}
-
-async function supabaseDelete(table, queryString) {
-  await supabaseRestRequest("DELETE", table, queryString);
 }
 
 // --- Étape 7 : Supabase ---
@@ -356,84 +383,6 @@ async function insertToSupabase(events) {
   return { inserted: batch.length };
 }
 
-// --- Notifications push : rappel de fin d'entraînement (1h30) ---
-async function sendWorkoutNotifications() {
-  if (!webpush || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return;
-  if (!SUPABASE_URL || !SUPABASE_KEY) return;
-
-  try {
-    const now = new Date();
-    const from = new Date(now.getTime() - 90 * 60 * 1000).toISOString();
-    const to   = new Date(now.getTime() - 85 * 60 * 1000).toISOString();
-
-    // Présences sans end_time dans la fenêtre ]90, 85] min : 5 min = période du CRON,
-    // pour que chaque passage soit notifié une seule fois
-    const presences = await supabaseGet(
-      "presences",
-      `timestamp=gt.${encodeURIComponent(from)}&timestamp=lte.${encodeURIComponent(to)}&end_time=is.null&accepte=is.true&select=badgeId,timestamp`
-    );
-
-    if (!presences.length) {
-      log("Notifications: aucune présence dans la fenêtre 85-90 min");
-      return;
-    }
-
-    log(`Notifications: ${presences.length} présence(s) à traiter`);
-
-    for (const presence of presences) {
-      const { badgeId, timestamp } = presence;
-      if (!badgeId) continue;
-
-      // Trouver le membre via badge_history avec filtre date (règle critique)
-      const bhRows = await supabaseGet(
-        "badge_history",
-        `badge_real_id=eq.${encodeURIComponent(badgeId)}&date_attribution=lte.${encodeURIComponent(timestamp)}&select=member_id,date_fin&order=date_attribution.desc&limit=10`
-      );
-      const ts = new Date(timestamp).getTime();
-      const bh = bhRows.find(
-        (row) => !row.date_fin || new Date(row.date_fin).getTime() >= ts
-      );
-      if (!bh) {
-        log(`Notifications: aucun membre trouvé pour badge ${badgeId}`);
-        continue;
-      }
-
-      // Subscriptions push du membre
-      const subs = await supabaseGet(
-        "push_subscriptions",
-        `member_id=eq.${bh.member_id}&select=endpoint,p256dh,auth`
-      );
-      if (!subs.length) continue;
-
-      const payload = JSON.stringify({
-        title: "BodyForce — Fin d'entraînement ?",
-        body: "Tu es en salle depuis 1h30. C'est terminé ?",
-        data: { badgeId, timestamp },
-      });
-
-      for (const sub of subs) {
-        try {
-          await webpush.sendNotification(
-            { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-            payload
-          );
-          log(`Notification envoyée → membre ${bh.member_id}`);
-        } catch (err) {
-          log(`Erreur push membre ${bh.member_id}: ${err.message}`);
-          if (err.statusCode === 410) {
-            await supabaseDelete(
-              "push_subscriptions",
-              `endpoint=eq.${encodeURIComponent(sub.endpoint)}`
-            );
-          }
-        }
-      }
-    }
-  } catch (err) {
-    log(`Erreur sendWorkoutNotifications: ${err.message}`);
-  }
-}
-
 // --- Rattrapage des passages refusés sur les pages 2..N de la liste ---
 // N'envoie QUE les refusés : l'upsert passe accepte=false sur la ligne existante
 // (ou l'ajoute, sans effet sur les stats). Les acceptés ne sont jamais renvoyés,
@@ -478,8 +427,8 @@ async function syncIntratone() {
       await refreshEventsBuffer(session);
     }
 
-    const rawResponse = await fetchEventsList(session);
-    const events = parseEventsHTML(rawResponse);
+    const lastKnown = await fetchLastKnownTimestamp();
+    const events = await collectNewEvents((page) => fetchEventsPage(session, page), lastKnown);
     log(`${events.length} événements trouvés`);
 
     let supaResult = { inserted: 0 };
@@ -487,8 +436,6 @@ async function syncIntratone() {
       supaResult = await insertToSupabase(events);
       log(`Supabase: ${supaResult.inserted} traités`);
     }
-
-    await sendWorkoutNotifications();
 
     // Rattrapage ponctuel des refus anciens : INTRATONE_BACKFILL_PAGES=N
     // (variable à poser le temps d'un run puis à retirer sur Render)
@@ -524,4 +471,4 @@ if (require.main === module) {
 
 
 // --- Export pour CRON ---
-module.exports = { syncIntratone, parseEventsHTML };
+module.exports = { syncIntratone, parseEventsHTML, collectNewEvents };
