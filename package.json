@@ -1,6 +1,6 @@
 {
   "name": "bodyforce-backend",
-  "version": "2.9.3",
+  "version": "2.9.4",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -16,6 +16,7 @@
     "node-file-dialog": "^1.0.3",
     "resend": "^6.41.0",
     "sqlite3": "^6.0.1",
+    "web-push": "^3.6.7",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   }
 }

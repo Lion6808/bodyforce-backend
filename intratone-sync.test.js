@@ -1,7 +1,7 @@
 // Lancer : npm test (pas "node --test" seul : il exécuterait aussi test-intratone-sync.js, une vraie synchro)
 const test = require("node:test");
 const assert = require("node:assert");
-const { parseEventsHTML, collectNewEvents, readSeveralTimes, summarize } = require("./intratone-sync");
+const { parseEventsHTML, collectNewEvents, readSeveralTimes, summarize, newRows, buildSyncPush } = require("./intratone-sync");
 
 const row = (icon, date, badge) =>
   `<tr><td><img src="${icon}"></td><td>${date}</td><td>Porte</td><td>${badge}</td><td>Nom</td></tr>`;
@@ -94,4 +94,31 @@ test("bilan : passages, sorties et refus arrivés après le dernier passage conn
   ];
   assert.deepStrictEqual(summarize(events, at(0)), { passages: 2, sorties: 1, refus: 1 });
   assert.deepStrictEqual(summarize([], at(0)), { passages: 0, sorties: 0, refus: 0 });
+});
+
+test("notification de bilan : titre, passages du plus récent au plus ancien, refus signalés", () => {
+  const at = (min) => new Date(Date.UTC(2026, 11, 17, 17, min)).toISOString(); // 18h en hiver à Paris
+  const events = [
+    { badgeId: "A", timestamp: at(0), accepte: true }, // déjà en base
+    { badgeId: "B", timestamp: at(5), accepte: true },
+    { badgeId: "C", timestamp: at(39), accepte: false },
+    { badgeId: null, timestamp: at(20), accepte: true },
+  ];
+  const rows = newRows(events, at(0));
+  assert.deepStrictEqual(rows.map((r) => r.timestamp), [at(39), at(20), at(5)]);
+  const names = new Map([[`B|${at(5)}`, "Jean Dupont"]]);
+  const push = buildSyncPush({ ok: true, counts: summarize(events, at(0)), rows, names });
+  assert.strictEqual(push.title, "Synchronisation : 1 passage, 1 sortie, 1 refus");
+  assert.strictEqual(push.body, "18:39 Badge inconnu (refusé)\n18:05 Jean Dupont");
+  assert.strictEqual(push.data.url, "/planning");
+});
+
+test("notification de bilan : rien de nouveau, échec, liste limitée à 8", () => {
+  assert.strictEqual(buildSyncPush({ ok: true, counts: { passages: 0, sorties: 0, refus: 0 } }).body, "Aucun nouveau passage");
+  const ko = buildSyncPush({ ok: false, error: "Login HTTP 403" });
+  assert.deepStrictEqual([ko.title, ko.body], ["Synchronisation échouée", "Login HTTP 403"]);
+  const rows = Array.from({ length: 11 }, (_, i) => ({ badgeId: `X${i}`, timestamp: new Date(Date.UTC(2026, 11, 17, 17, 59 - i)).toISOString(), accepte: true }));
+  const body = buildSyncPush({ ok: true, counts: { passages: 11, sorties: 0, refus: 0 }, rows }).body.split("\n");
+  assert.strictEqual(body.length, 9);
+  assert.strictEqual(body[8], "et 3 autres");
 });

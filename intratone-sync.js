@@ -5,6 +5,12 @@
 // Description: Synchronisation automatique Intratone → Supabase (CRON-ready)
 
 const https = require("https");
+let webpush = null;
+try {
+  webpush = require("web-push");
+} catch (_) {
+  /* notifications push désactivées */
+}
 
 // --- Configuration (variables d'environnement) ---
 const INTRATONE = {
@@ -26,6 +32,15 @@ const READ_AT_S = (process.env.INTRATONE_READ_AT_S || "180,300,480").split(",").
 // Garde-fou de lecture : 40 pages = 1 000 événements
 const MAX_PAGES = parseInt(process.env.INTRATONE_MAX_PAGES || "40", 10);
 const BACKFILL_PAGES = parseInt(process.env.INTRATONE_BACKFILL_PAGES || "0", 10);
+
+// Notification push du bilan aux téléphones abonnés du comité (lancement par le bouton)
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "";
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "";
+const VAPID_EMAIL = process.env.VAPID_EMAIL || "mailto:admin@bodyforce.fr";
+const PUSH_ENABLED = !!(webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+if (PUSH_ENABLED) webpush.setVapidDetails(VAPID_EMAIL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+// Passages listés dans la notification (les plus récents)
+const PUSH_LIST_MAX = 8;
 
 // --- Helpers HTTP ---
 function httpsRequest(options, postData) {
@@ -354,25 +369,134 @@ async function markRunStart() {
     run_refus: null,
     run_error: null,
   });
+  return manual;
 }
 
-// Compte ce qui est arrivé après le dernier passage déjà en base (même clé que l'upsert).
-function summarize(events, lastKnown) {
+// Ce qui est arrivé après le dernier passage déjà en base (même clé que l'upsert),
+// du plus récent au plus ancien.
+function newRows(events, lastKnown) {
   const limit = lastKnown ? new Date(lastKnown).getTime() : -Infinity;
   const rows = new Map();
   for (const e of events) {
     if (new Date(e.timestamp).getTime() <= limit) continue;
     const key = `${e.badgeId}|${e.timestamp}`;
     const prev = rows.get(key);
-    rows.set(key, { badgeId: e.badgeId, accepte: (prev && prev.accepte) || e.accepte });
+    rows.set(key, { badgeId: e.badgeId, timestamp: e.timestamp, accepte: (prev && prev.accepte) || e.accepte });
   }
+  return [...rows.values()].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+}
+
+function summarize(events, lastKnown) {
   const out = { passages: 0, sorties: 0, refus: 0 };
-  for (const r of rows.values()) {
+  for (const r of newRows(events, lastKnown)) {
     if (!r.badgeId) out.sorties++;
     else if (r.accepte) out.passages++;
     else out.refus++;
   }
   return out;
+}
+
+// --- Notification push du bilan ---
+const parisTime = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
+const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
+
+// Contenu de la notification. rows : passages du run (plus récent d'abord),
+// names : badgeId|timestamp -> nom du titulaire du badge à cette date.
+function buildSyncPush({ ok, error, counts, rows = [], names = new Map() }) {
+  const data = { url: "/planning" };
+  if (!ok) {
+    return { title: "Synchronisation échouée", body: error || "Erreur inconnue", data };
+  }
+  const parts = [];
+  if (counts.passages) parts.push(plural(counts.passages, "passage"));
+  if (counts.sorties) parts.push(plural(counts.sorties, "sortie"));
+  if (counts.refus) parts.push(`${counts.refus} refus`);
+  if (!parts.length) {
+    return { title: "Synchronisation terminée", body: "Aucun nouveau passage", data };
+  }
+  const badged = rows.filter((r) => r.badgeId);
+  const lines = badged.slice(0, PUSH_LIST_MAX).map((r) => {
+    const who = names.get(`${r.badgeId}|${r.timestamp}`) || "Badge inconnu";
+    return `${parisTime.format(new Date(r.timestamp))} ${who}${r.accepte ? "" : " (refusé)"}`;
+  });
+  if (badged.length > PUSH_LIST_MAX) lines.push(`et ${badged.length - PUSH_LIST_MAX} autres`);
+  return {
+    title: `Synchronisation : ${parts.join(", ")}`,
+    body: lines.length ? lines.join("\n") : "Uniquement des sorties",
+    data,
+  };
+}
+
+const inList = (values) => `in.(${values.map((v) => `"${String(v).replace(/"/g, "")}"`).join(",")})`;
+
+// Titulaire de chaque badge à la date du passage : badge_history filtré par dates
+// (un badge réattribué ne doit pas prendre le nom du nouveau titulaire).
+async function resolveNames(rows) {
+  const names = new Map();
+  const badged = rows.filter((r) => r.badgeId).slice(0, PUSH_LIST_MAX);
+  if (!badged.length) return names;
+  const badges = [...new Set(badged.map((r) => r.badgeId))];
+  const history = await supabaseGet(
+    "badge_history",
+    `select=member_id,badge_real_id,date_attribution,date_fin&badge_real_id=${encodeURIComponent(inList(badges))}&order=date_attribution.desc`
+  );
+  const owner = new Map();
+  for (const r of badged) {
+    const ts = new Date(r.timestamp).getTime();
+    const h = history.find(
+      (b) =>
+        b.badge_real_id === r.badgeId &&
+        new Date(b.date_attribution).getTime() <= ts &&
+        (!b.date_fin || new Date(b.date_fin).getTime() >= ts)
+    );
+    if (h) owner.set(`${r.badgeId}|${r.timestamp}`, h.member_id);
+  }
+  const ids = [...new Set(owner.values())];
+  if (!ids.length) return names;
+  const members = await supabaseGet("members", `select=id,firstName,name&id=${encodeURIComponent(inList(ids))}`);
+  const byId = new Map(members.map((m) => [m.id, `${m.firstName || ""} ${m.name || ""}`.trim()]));
+  for (const [key, id] of owner) if (byId.get(id)) names.set(key, byId.get(id));
+  return names;
+}
+
+// Abonnements push des comptes du comité : admin actif ou fiche de type comité
+async function fetchCommitteeSubscriptions() {
+  const [admins, comite] = await Promise.all([
+    supabaseGet("user_roles", "select=user_id&role=eq.admin&is_disabled=eq.false"),
+    supabaseGet("members", "select=user_id&member_type=eq.comite&user_id=not.is.null"),
+  ]);
+  const users = [...new Set([...admins, ...comite].map((r) => r.user_id).filter(Boolean))];
+  if (!users.length) return [];
+  return supabaseGet("push_subscriptions", `select=endpoint,p256dh,auth&user_id=${encodeURIComponent(inList(users))}`);
+}
+
+// Ne fait jamais échouer la synchro
+async function sendSyncPush(result) {
+  if (!PUSH_ENABLED) {
+    log("Notification push non envoyée : web-push ou clés VAPID absents");
+    return;
+  }
+  try {
+    const names = result.ok ? await resolveNames(result.rows || []) : new Map();
+    const payload = JSON.stringify({ ...buildSyncPush({ ...result, names }), tag: "intratone-sync" });
+    const subs = await fetchCommitteeSubscriptions();
+    let sent = 0;
+    for (const sub of subs) {
+      try {
+        await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload);
+        sent++;
+      } catch (err) {
+        log(`Push refusé (HTTP ${err.statusCode || "?"})`);
+        // Abonnement expiré ou retiré par le téléphone : on le supprime
+        if (err.statusCode === 404 || err.statusCode === 410) {
+          await supabaseRestRequest("DELETE", "push_subscriptions", `endpoint=eq.${encodeURIComponent(sub.endpoint)}`);
+        }
+      }
+    }
+    log(`Notification push : ${sent}/${subs.length} appareil(s)`);
+  } catch (err) {
+    log(`Notification push non envoyée : ${err.message}`);
+  }
 }
 
 // --- Étape 7 : Supabase ---
@@ -492,7 +616,7 @@ async function readSeveralTimes(readAt, read, insert, pause = wait) {
 // --- Orchestrateur principal ---
 async function syncIntratone() {
   log("========== Début synchronisation ==========");
-  await markRunStart();
+  const manual = await markRunStart();
   try {
     const session = await login();
     await initSession(session);
@@ -517,6 +641,7 @@ async function syncIntratone() {
     if (BACKFILL_PAGES > 1) await backfillRefused(session, BACKFILL_PAGES);
 
     const counts = summarize(received, lastKnown);
+    const rows = newRows(received, lastKnown);
     log(`Bilan : ${counts.passages} passages, ${counts.sorties} sorties, ${counts.refus} refus`);
     await writeRunStatus({
       run_finished_at: new Date().toISOString(),
@@ -525,12 +650,14 @@ async function syncIntratone() {
       run_sorties: counts.sorties,
       run_refus: counts.refus,
     });
+    if (manual) await sendSyncPush({ ok: true, counts, rows });
 
     log("========== Fin synchronisation ==========");
     return { success: true, events: total };
   } catch (err) {
     log(`ERREUR: ${err.message}`);
     await writeRunStatus({ run_finished_at: new Date().toISOString(), run_ok: false, run_error: err.message.substring(0, 300) });
+    if (manual) await sendSyncPush({ ok: false, error: err.message.substring(0, 200) });
     return { success: false, error: err.message };
   }
 }
@@ -557,4 +684,4 @@ if (require.main === module) {
 
 
 // --- Export pour CRON ---
-module.exports = { syncIntratone, parseEventsHTML, collectNewEvents, readSeveralTimes, summarize };
+module.exports = { syncIntratone, parseEventsHTML, collectNewEvents, readSeveralTimes, summarize, newRows, buildSyncPush };
