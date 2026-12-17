@@ -1,22 +1,13 @@
 {
   "name": "bodyforce-backend",
-  "version": "2.9.4",
-  "main": "server.js",
+  "version": "2.10.0",
+  "description": "Synchronisation Intratone vers Supabase (cron Render)",
+  "main": "intratone-sync.js",
   "scripts": {
-    "start": "node server.js",
+    "start": "node intratone-sync.js",
     "test": "node --test intratone-sync.test.js"
   },
   "dependencies": {
-    "bcrypt": "^6.0.0",
-    "bcryptjs": "^3.0.2",
-    "cors": "^2.8.5",
-    "express": "^4.18.2",
-    "helmet": "^8.1.0",
-    "multer": "^2.0.1",
-    "node-file-dialog": "^1.0.3",
-    "resend": "^6.41.0",
-    "sqlite3": "^6.0.1",
-    "web-push": "^3.6.7",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "web-push": "^3.6.7"
   }
 }
