@@ -322,6 +322,59 @@ async function supabaseGet(table, queryString) {
   return JSON.parse(res.body.toString("utf-8"));
 }
 
+// --- Bilan du run dans intratone_sync (lu par l'appli : notification de fin) ---
+// Ne fait jamais échouer la synchro : le bilan est un plus, les passages passent avant.
+const MANUAL_WINDOW_MS = 5 * 60 * 1000;
+
+async function writeRunStatus(fields) {
+  try {
+    const res = await supabaseRestRequest("PATCH", "intratone_sync", "id=eq.1", fields);
+    if (res.status < 200 || res.status >= 300) log(`Bilan non enregistré : HTTP ${res.status}`);
+  } catch (err) {
+    log(`Bilan non enregistré : ${err.message}`);
+  }
+}
+
+async function markRunStart() {
+  let manual = false;
+  try {
+    const [row] = await supabaseGet("intratone_sync", "select=last_requested_at&id=eq.1");
+    manual = !!row && Date.now() - new Date(row.last_requested_at).getTime() < MANUAL_WINDOW_MS;
+  } catch (err) {
+    log(`Origine du lancement inconnue : ${err.message}`);
+  }
+  log(`Lancement ${manual ? "manuel (bouton)" : "planifié"}`);
+  await writeRunStatus({
+    run_started_at: new Date().toISOString(),
+    run_finished_at: null,
+    run_manual: manual,
+    run_ok: null,
+    run_passages: null,
+    run_sorties: null,
+    run_refus: null,
+    run_error: null,
+  });
+}
+
+// Compte ce qui est arrivé après le dernier passage déjà en base (même clé que l'upsert).
+function summarize(events, lastKnown) {
+  const limit = lastKnown ? new Date(lastKnown).getTime() : -Infinity;
+  const rows = new Map();
+  for (const e of events) {
+    if (new Date(e.timestamp).getTime() <= limit) continue;
+    const key = `${e.badgeId}|${e.timestamp}`;
+    const prev = rows.get(key);
+    rows.set(key, { badgeId: e.badgeId, accepte: (prev && prev.accepte) || e.accepte });
+  }
+  const out = { passages: 0, sorties: 0, refus: 0 };
+  for (const r of rows.values()) {
+    if (!r.badgeId) out.sorties++;
+    else if (r.accepte) out.passages++;
+    else out.refus++;
+  }
+  return out;
+}
+
 // --- Étape 7 : Supabase ---
 async function insertToSupabase(events) {
   if (!events.length) {
@@ -439,6 +492,7 @@ async function readSeveralTimes(readAt, read, insert, pause = wait) {
 // --- Orchestrateur principal ---
 async function syncIntratone() {
   log("========== Début synchronisation ==========");
+  await markRunStart();
   try {
     const session = await login();
     await initSession(session);
@@ -451,16 +505,32 @@ async function syncIntratone() {
       await refreshEventsBuffer(session);
       return collectNewEvents((page) => fetchEventsPage(session, page), lastKnown);
     };
-    const total = await readSeveralTimes(recupOk ? READ_AT_S : [0], read, insertToSupabase);
+    const received = [];
+    const insert = (events) => {
+      received.push(...events);
+      return insertToSupabase(events);
+    };
+    const total = await readSeveralTimes(recupOk ? READ_AT_S : [0], read, insert);
 
     // Rattrapage ponctuel des refus anciens : INTRATONE_BACKFILL_PAGES=N
     // (variable à poser le temps d'un run puis à retirer sur Render)
     if (BACKFILL_PAGES > 1) await backfillRefused(session, BACKFILL_PAGES);
 
+    const counts = summarize(received, lastKnown);
+    log(`Bilan : ${counts.passages} passages, ${counts.sorties} sorties, ${counts.refus} refus`);
+    await writeRunStatus({
+      run_finished_at: new Date().toISOString(),
+      run_ok: true,
+      run_passages: counts.passages,
+      run_sorties: counts.sorties,
+      run_refus: counts.refus,
+    });
+
     log("========== Fin synchronisation ==========");
     return { success: true, events: total };
   } catch (err) {
     log(`ERREUR: ${err.message}`);
+    await writeRunStatus({ run_finished_at: new Date().toISOString(), run_ok: false, run_error: err.message.substring(0, 300) });
     return { success: false, error: err.message };
   }
 }
@@ -487,4 +557,4 @@ if (require.main === module) {
 
 
 // --- Export pour CRON ---
-module.exports = { syncIntratone, parseEventsHTML, collectNewEvents, readSeveralTimes };
+module.exports = { syncIntratone, parseEventsHTML, collectNewEvents, readSeveralTimes, summarize };

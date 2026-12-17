@@ -1,7 +1,7 @@
 // Lancer : npm test (pas "node --test" seul : il exécuterait aussi test-intratone-sync.js, une vraie synchro)
 const test = require("node:test");
 const assert = require("node:assert");
-const { parseEventsHTML, collectNewEvents, readSeveralTimes } = require("./intratone-sync");
+const { parseEventsHTML, collectNewEvents, readSeveralTimes, summarize } = require("./intratone-sync");
 
 const row = (icon, date, badge) =>
   `<tr><td><img src="${icon}"></td><td>${date}</td><td>Porte</td><td>${badge}</td><td>Nom</td></tr>`;
@@ -79,4 +79,19 @@ test("plusieurs lectures : un passage arrivé tard est enregistré dans le même
   assert.deepStrictEqual(pauses, [180, 120, 180]);
   assert.deepStrictEqual(inserted, [1, 1, 2]);
   assert.strictEqual(total, 2);
+});
+
+test("bilan : passages, sorties et refus arrivés après le dernier passage connu", () => {
+  const at = (min) => new Date(Date.UTC(2026, 11, 17, 18, min)).toISOString();
+  const events = [
+    { badgeId: "A", timestamp: at(0), accepte: true }, // déjà en base
+    { badgeId: "B", timestamp: at(5), accepte: true },
+    { badgeId: "B", timestamp: at(5), accepte: true }, // relu à la lecture suivante
+    { badgeId: "C", timestamp: at(6), accepte: false },
+    { badgeId: "D", timestamp: at(7), accepte: false },
+    { badgeId: "D", timestamp: at(7), accepte: true }, // même minute : accepté
+    { badgeId: null, timestamp: at(8), accepte: true },
+  ];
+  assert.deepStrictEqual(summarize(events, at(0)), { passages: 2, sorties: 1, refus: 1 });
+  assert.deepStrictEqual(summarize([], at(0)), { passages: 0, sorties: 0, refus: 0 });
 });

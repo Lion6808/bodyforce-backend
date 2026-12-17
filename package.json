@@ -1,6 +1,6 @@
 {
   "name": "bodyforce-backend",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
