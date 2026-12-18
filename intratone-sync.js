@@ -402,7 +402,8 @@ const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
 
 // Contenu de la notification. rows : passages du run (plus récent d'abord),
 // names : badgeId|timestamp -> nom du titulaire du badge à cette date.
-function buildSyncPush({ ok, error, counts, rows = [], names = new Map() }) {
+// progress : notification envoyée entre deux lectures, remplacée ensuite par le bilan.
+function buildSyncPush({ ok, error, counts, rows = [], names = new Map(), progress = false }) {
   const data = { url: "/planning" };
   if (!ok) {
     return { title: "Synchronisation échouée", body: error || "Erreur inconnue", data };
@@ -421,7 +422,7 @@ function buildSyncPush({ ok, error, counts, rows = [], names = new Map() }) {
   });
   if (badged.length > PUSH_LIST_MAX) lines.push(`et ${badged.length - PUSH_LIST_MAX} autres`);
   return {
-    title: `Synchronisation : ${parts.join(", ")}`,
+    title: `${progress ? "Synchronisation en cours" : "Synchronisation"} : ${parts.join(", ")}`,
     body: lines.length ? lines.join("\n") : "Uniquement des sorties",
     data,
   };
@@ -625,16 +626,30 @@ async function syncIntratone() {
     log(`Dernier passage déjà enregistré : ${lastKnown || "aucun"}`);
 
     const recupOk = await triggerRecup(session);
+    const plan = recupOk ? READ_AT_S : [0];
+    let readsDone = 0;
+    let pushedRows = 0;
     const read = async () => {
+      readsDone++;
       await refreshEventsBuffer(session);
       return collectNewEvents((page) => fetchEventsPage(session, page), lastKnown);
     };
     const received = [];
-    const insert = (events) => {
+    // Lancement par le bouton : une notification dès qu'une lecture apporte du nouveau,
+    // sauf à la dernière, que le bilan remplace.
+    const insert = async (events) => {
       received.push(...events);
-      return insertToSupabase(events);
+      const result = await insertToSupabase(events);
+      if (manual && readsDone < plan.length) {
+        const rows = newRows(received, lastKnown);
+        if (rows.length > pushedRows) {
+          pushedRows = rows.length;
+          await sendSyncPush({ ok: true, progress: true, counts: summarize(received, lastKnown), rows });
+        }
+      }
+      return result;
     };
-    const total = await readSeveralTimes(recupOk ? READ_AT_S : [0], read, insert);
+    const total = await readSeveralTimes(plan, read, insert);
 
     // Rattrapage ponctuel des refus anciens : INTRATONE_BACKFILL_PAGES=N
     // (variable à poser le temps d'un run puis à retirer sur Render)

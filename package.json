@@ -1,6 +1,6 @@
 {
   "name": "bodyforce-backend",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "description": "Synchronisation Intratone vers Supabase (cron Render)",
   "main": "intratone-sync.js",
   "scripts": {

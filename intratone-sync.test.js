@@ -122,3 +122,10 @@ test("notification de bilan : rien de nouveau, échec, liste limitée à 8", () 
   assert.strictEqual(body.length, 9);
   assert.strictEqual(body[8], "et 3 autres");
 });
+
+test("notification entre deux lectures : titre « en cours »", () => {
+  const rows = [{ badgeId: "B", timestamp: new Date(Date.UTC(2026, 11, 17, 17, 5)).toISOString(), accepte: true }];
+  const push = buildSyncPush({ ok: true, progress: true, counts: { passages: 1, sorties: 0, refus: 0 }, rows });
+  assert.strictEqual(push.title, "Synchronisation en cours : 1 passage");
+  assert.strictEqual(push.body, "18:05 Badge inconnu");
+});
